@@ -278,6 +278,23 @@ _RUN_TEXT_XPATH: Final = etree.XPath(
 )
 """Run children that hold text: python-docx ``Run.text`` plus ``w:sym``."""
 
+_RUN_TEXT_TAGS: Final[frozenset[str]] = frozenset(
+    f"{_W_NS_CLARK}{name}"
+    for name in ("br", "cr", "noBreakHyphen", "ptab", "t", "tab", "sym")
+)
+"""Clark names of the run children selected by ``_RUN_TEXT_XPATH``."""
+
+_HYPERLINK_FIELD_NAME: Final[str] = "HYPERLINK"
+"""Field name of a Word hyperlink instruction. Matching is case-insensitive."""
+
+_FIELD_ARGUMENT_SWITCHES: Final[frozenset[str]] = frozenset({"l", "o", "t", "m"})
+"""HYPERLINK switches that take an argument. ``\\l`` is the anchor."""
+
+_UNWRAPPED_PARAGRAPH_TAGS: Final[frozenset[str]] = frozenset(
+    {"smartTag", "customXml", "ins", "fldSimple"}
+)
+"""Inline wrappers whose children are read with the wrapper's parent."""
+
 # The XPath expressions below run once per body element, paragraph or run.
 # `element.xpath(...)` compiles its expression on every call, so they are
 # compiled once here.
@@ -369,6 +386,18 @@ def _get_sym_text(sym: BaseOxmlElement) -> str:
     return char
 
 
+def _visible_run_child_text(child: BaseOxmlElement, *, symbol_font: bool) -> str | None:
+    """Return the visible text of one run child, or None when it is not text."""
+    tag = child.tag
+    if tag == f"{_W_NS_CLARK}sym":
+        return _get_sym_text(child)
+    if tag not in _RUN_TEXT_TAGS:
+        return None
+    if symbol_font and tag == f"{_W_NS_CLARK}t":
+        return "".join(map(_map_symbol_font_char, str(child)))
+    return str(child)
+
+
 def _get_run_text(run: Run) -> str:
     """Return the text of a run, including its ``w:sym`` characters.
 
@@ -384,13 +413,186 @@ def _get_run_text(run: Run) -> str:
     symbol_font = _is_symbol_font(run.font.name)
     parts: list[str] = []
     for child in _RUN_TEXT_XPATH(run._r):
-        if child.tag == f"{_W_NS_CLARK}sym":
-            parts.append(_get_sym_text(child))
-        elif symbol_font and child.tag == f"{_W_NS_CLARK}t":
-            parts.append("".join(map(_map_symbol_font_char, str(child))))
-        else:
-            parts.append(str(child))
+        text = _visible_run_child_text(child, symbol_font=symbol_font)
+        if text is not None:
+            parts.append(text)
     return "".join(parts)
+
+
+def _skip_field_space(text: str, index: int) -> int:
+    """Return the index of the next non-space character at or after ``index``."""
+    length = len(text)
+    while index < length and text[index].isspace():
+        index += 1
+    return index
+
+
+def _read_quoted_field_argument(text: str, start: int) -> tuple[str, int]:
+    """Read a double-quoted field argument that starts just after the quote.
+
+    A backslash escapes the next character. A missing closing quote reads
+    through the end of ``text``. The scan is linear in the instruction.
+    """
+    parts: list[str] = []
+    index = start
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "\\":
+            index += 1
+            if index < length:
+                parts.append(text[index])
+                index += 1
+            continue
+        if char == '"':
+            return "".join(parts), index + 1
+        parts.append(char)
+        index += 1
+    return "".join(parts), index
+
+
+def _read_field_argument(text: str, index: int) -> tuple[str, int]:
+    """Read one field argument whose first character is at ``index``."""
+    if index < len(text) and text[index] == '"':
+        return _read_quoted_field_argument(text, index + 1)
+    start = index
+    length = len(text)
+    while index < length and not text[index].isspace() and text[index] != "\\":
+        index += 1
+    return text[start:index], index
+
+
+def _parse_hyperlink_field_instruction(instruction: str) -> str | None:
+    """Return the address of a HYPERLINK field instruction, or None.
+
+    The address is the quoted or bare target. A ``\\l`` anchor is appended as
+    ``#fragment``. An instruction that is only ``\\l "anchor"`` returns
+    ``#anchor``. Other switches, including the ``\\o`` tooltip, are ignored.
+    Any other field type returns None.
+
+    Args:
+        instruction: The ``w:instr`` or joined ``w:instrText`` of one field.
+
+    Returns:
+        The address string, or None when the field is not a HYPERLINK field
+        or it has no target and no anchor.
+    """
+    length = len(instruction)
+    index = _skip_field_space(instruction, 0)
+    keyword_end = index + len(_HYPERLINK_FIELD_NAME)
+    if instruction[index:keyword_end].upper() != _HYPERLINK_FIELD_NAME:
+        return None
+    if keyword_end < length:
+        boundary = instruction[keyword_end]
+        if boundary != '"' and boundary != "\\" and not boundary.isspace():
+            return None
+
+    target: str | None = None
+    anchor: str | None = None
+    index = keyword_end
+    while index < length:
+        index = _skip_field_space(instruction, index)
+        if index >= length:
+            break
+        if instruction[index] == "\\":
+            index += 1
+            if index >= length:
+                break
+            switch = instruction[index].lower()
+            index += 1
+            if switch not in _FIELD_ARGUMENT_SWITCHES:
+                continue
+            index = _skip_field_space(instruction, index)
+            if index >= length or instruction[index] == "\\":
+                continue
+            argument, index = _read_field_argument(instruction, index)
+            if switch == "l":
+                anchor = argument
+            continue
+        argument, index = _read_field_argument(instruction, index)
+        if target is None:
+            target = argument
+
+    if target and anchor:
+        return f"{target}#{anchor}"
+    if target:
+        return target
+    if anchor:
+        return f"#{anchor}"
+    return None
+
+
+def _resolve_hyperlink_address(address: str) -> AnyUrl | Path | None:
+    """Return a URL or a local path for a hyperlink address.
+
+    A scheme-less address is a filesystem path. An address with a scheme is a
+    URL. A malformed URL is dropped so one bad link does not abort conversion.
+
+    Args:
+        address: The address, including a ``#fragment`` when there is one.
+
+    Returns:
+        An ``AnyUrl``, a ``Path``, or None when ``address`` is empty or the
+        URL is malformed.
+    """
+    if not address:
+        return None
+    if not urlparse(address).scheme:
+        return Path(address)
+    try:
+        return AnyUrl(address)
+    except ValidationError:
+        _log.warning("Skipping malformed hyperlink address: %r", address)
+        return None
+
+
+class _OpenHyperlinkField:
+    """One field open while a paragraph is read.
+
+    ``instruction_parts`` collects ``w:instrText`` until the field separates.
+    ``in_result`` is true after ``separate``, and for ``w:fldSimple``, whose
+    children are the result. ``is_hyperlink`` is true when the instruction is
+    a HYPERLINK field. ``target`` is the resolved address, or None when that
+    address is missing or malformed.
+    """
+
+    __slots__ = ("in_result", "instruction_parts", "is_hyperlink", "target")
+
+    def __init__(self) -> None:
+        self.instruction_parts: list[str] = []
+        self.in_result: bool = False
+        self.is_hyperlink: bool = False
+        self.target: AnyUrl | Path | None = None
+
+
+def _active_field_hyperlink(
+    fields: list[_OpenHyperlinkField],
+) -> AnyUrl | Path | None:
+    """Return the hyperlink target of the innermost open field result."""
+    for field in reversed(fields):
+        if not field.in_result:
+            return None
+        if field.is_hyperlink:
+            return field.target
+    return None
+
+
+def _run_has_field_markup(run_element: BaseOxmlElement) -> bool:
+    """Return True when ``run_element`` contains a field character or instruction."""
+    for child in run_element:
+        name = etree.QName(child).localname
+        if name == "fldChar" or name == "instrText":
+            return True
+    return False
+
+
+def _iter_unwrapped_children(node: BaseOxmlElement) -> Iterator[BaseOxmlElement]:
+    """Yield children, descending into inline wrappers and ``w:fldSimple``."""
+    for child in node:
+        if etree.QName(child).localname in _UNWRAPPED_PARAGRAPH_TAGS:
+            yield from _iter_unwrapped_children(child)
+        else:
+            yield child
 
 
 def _int_to_letter_marker(value: int) -> str:
@@ -940,6 +1142,258 @@ _MAX_START_OVERRIDE: Final = 32767
 """The largest ``w:startOverride`` value that is applied. Letter and Roman markers
 grow with the number, so a larger value would build very long markers. 32767 is
 also the largest ``startAt`` that PowerPoint allows (``ST_TextBulletStartAtNum``)."""
+
+
+class _ParagraphContentReader:
+    """Read one paragraph's shown text, formatting, and hyperlink targets.
+
+    A ``w:hyperlink`` uses its relationship. A HYPERLINK field uses the target
+    parsed from its instruction. Other fields contribute only their result text.
+    """
+
+    def __init__(
+        self,
+        backend: MsWordDocumentBackend,
+        paragraph: Paragraph,
+        *,
+        with_format: bool,
+    ) -> None:
+        self._backend = backend
+        self._paragraph = paragraph
+        self._with_format = with_format
+        self._content: list[tuple[str, Formatting | None, AnyUrl | Path | None]] = []
+        self._fields: list[_OpenHyperlinkField] = []
+        self._previous_field_result = False
+        self._show_all = not backend._uses_hidden_text or backend._is_hidden_paragraph(
+            paragraph
+        )
+        # Resolved on first use. A caller may pass a stand-in paragraph whose
+        # style has no ``element`` and then never read a run.
+        self._style_chain: tuple[CharacterStyle, ...] | None = None
+        self._field_text: list[str] = []
+        self._field_link: AnyUrl | Path | None = None
+        self._field_format: Formatting | None = None
+        self._field_run: Run | None = None
+
+    def read(self) -> list[tuple[str, Formatting | None, AnyUrl | Path | None]]:
+        """Return one tuple per shown run or hyperlink."""
+        self._walk(self._paragraph._p)
+        return self._content
+
+    def _paragraph_style_chain(self) -> tuple[CharacterStyle, ...]:
+        chain = self._style_chain
+        if chain is None:
+            chain = self._backend._get_style_chain(self._paragraph.style)
+            self._style_chain = chain
+        return chain
+
+    def _is_shown(self, run: Run) -> bool:
+        if self._show_all:
+            return True
+        return not self._backend._is_hidden_run(run, self._paragraph_style_chain())
+
+    def _format(self, run: Run) -> Formatting | None:
+        if not self._with_format:
+            return None
+        return self._backend._get_format_from_run(
+            run, self._paragraph, self._paragraph_style_chain()
+        )
+
+    def _current_link(self) -> AnyUrl | Path | None:
+        if not self._with_format:
+            return None
+        return _active_field_hyperlink(self._fields)
+
+    def _append(
+        self,
+        text: str,
+        formatting: Formatting | None,
+        link: AnyUrl | Path | None,
+        *,
+        field_result: bool,
+    ) -> None:
+        if (
+            field_result
+            and self._previous_field_result
+            and link is not None
+            and self._content
+            and self._content[-1][1] == formatting
+            and self._content[-1][2] == link
+        ):
+            previous = self._content[-1]
+            self._content[-1] = (previous[0] + text, formatting, link)
+            return
+        self._content.append((text, formatting, link))
+        self._previous_field_result = field_result and link is not None
+
+    def _apply_fld_char(self, element: BaseOxmlElement) -> None:
+        fld_type = element.get(f"{_W_NS_CLARK}fldCharType")
+        if fld_type == "begin":
+            self._fields.append(_OpenHyperlinkField())
+            return
+        if not self._fields:
+            return
+        if fld_type == "end":
+            self._fields.pop()
+            return
+        if fld_type != "separate" or self._fields[-1].in_result:
+            return
+        field = self._fields[-1]
+        field.in_result = True
+        if not self._with_format:
+            return
+        address = _parse_hyperlink_field_instruction("".join(field.instruction_parts))
+        if address is None:
+            return
+        field.is_hyperlink = True
+        field.target = _resolve_hyperlink_address(address)
+
+    def _append_instr(self, element: BaseOxmlElement) -> None:
+        if not self._fields or self._fields[-1].in_result:
+            return
+        self._fields[-1].instruction_parts.append(element.text or "")
+
+    def _note_field_markup(self, run_element: BaseOxmlElement) -> None:
+        for child in run_element:
+            name = etree.QName(child).localname
+            if name == "fldChar":
+                self._apply_fld_char(child)
+            elif name == "instrText":
+                self._append_instr(child)
+
+    def _flush_field_run_text(self) -> None:
+        text = "".join(self._field_text)
+        self._field_text.clear()
+        if not text or self._field_run is None:
+            return
+        if self._field_format is None:
+            self._field_format = self._format(self._field_run)
+        self._append(
+            text,
+            self._field_format,
+            self._field_link,
+            field_result=self._field_link is not None,
+        )
+
+    def _consume_visible_field_run(self, run: Run) -> None:
+        self._field_text = []
+        self._field_link = self._current_link()
+        self._field_format = None
+        self._field_run = run
+        symbol_font = _is_symbol_font(run.font.name)
+        for child in run._r:
+            name = etree.QName(child).localname
+            if name == "fldChar":
+                self._flush_field_run_text()
+                self._apply_fld_char(child)
+                self._field_link = self._current_link()
+                continue
+            if name == "instrText":
+                self._append_instr(child)
+                continue
+            piece = _visible_run_child_text(child, symbol_font=symbol_font)
+            if piece:
+                self._field_text.append(piece)
+        self._flush_field_run_text()
+
+    def _consume_run(self, run_element: BaseOxmlElement) -> None:
+        run = Run(run_element, self._paragraph)
+        shown = self._is_shown(run)
+        if not _run_has_field_markup(run_element):
+            if not shown:
+                return
+            text = _get_run_text(run)
+            link = self._current_link() if text else None
+            self._append(text, self._format(run), link, field_result=link is not None)
+            return
+        # Word often hides the field code (``w:vanish``) and shows the result.
+        # The instruction is still the source of the target.
+        if not shown:
+            self._note_field_markup(run_element)
+            return
+        self._consume_visible_field_run(run)
+
+    def _append_hyperlink(self, child: BaseOxmlElement) -> None:
+        item = Hyperlink(child, self._paragraph)
+        # Hyperlink.text and Hyperlink.runs only read the direct w:r children,
+        # so also read the runs nested in the same wrappers (for example a
+        # tracked insertion inside the link).
+        all_runs = [
+            Run(r_el, self._paragraph)
+            for r_el in _iter_unwrapped_children(child)
+            if r_el.tag == f"{_W_NS_CLARK}r"
+        ]
+        for run in all_runs:
+            self._note_field_markup(run._r)
+        shown = [run for run in all_runs if self._is_shown(run)]
+        if all_runs and not shown:
+            self._previous_field_result = False
+            return
+        link = self._backend._get_hyperlink_target(item) if self._with_format else None
+        if link is None and self._with_format:
+            link = self._current_link()
+        self._content.append(
+            (
+                "".join(_get_run_text(run) for run in shown),
+                self._format(shown[0]) if shown else None,
+                link,
+            )
+        )
+        self._previous_field_result = False
+
+    def _append_sdt(self, child: BaseOxmlElement) -> None:
+        runs = [
+            run
+            for run in (
+                Run(r_el, self._paragraph) for r_el in _SDT_CONTENT_RUNS_XPATH(child)
+            )
+            if self._is_shown(run)
+        ]
+        text = "".join(part for run in runs for part in run._r.xpath("./w:t/text()"))
+        if len(text) == 0:
+            return
+        link = self._current_link()
+        self._append(
+            text,
+            self._format(runs[0]) if runs else None,
+            link,
+            field_result=link is not None,
+        )
+
+    def _walk_fld_simple(self, element: BaseOxmlElement) -> None:
+        address = None
+        if self._with_format:
+            address = _parse_hyperlink_field_instruction(
+                element.get(f"{_W_NS_CLARK}instr") or ""
+            )
+        frame: _OpenHyperlinkField | None = None
+        if address is not None:
+            frame = _OpenHyperlinkField()
+            frame.in_result = True
+            frame.is_hyperlink = True
+            frame.target = _resolve_hyperlink_address(address)
+            self._fields.append(frame)
+        self._walk(element)
+        if frame is None:
+            return
+        while self._fields and self._fields[-1] is not frame:
+            self._fields.pop()
+        if self._fields:
+            self._fields.pop()
+
+    def _walk(self, node: BaseOxmlElement) -> None:
+        for child in node:
+            tag_name = etree.QName(child).localname
+            if tag_name in {"smartTag", "customXml", "ins"}:
+                self._walk(child)
+            elif tag_name == "fldSimple":
+                self._walk_fld_simple(child)
+            elif tag_name == "sdt":
+                self._append_sdt(child)
+            elif tag_name == "hyperlink":
+                self._append_hyperlink(child)
+            elif tag_name == "r":
+                self._consume_run(child)
 
 
 class MsWordDocumentBackend(DeclarativeDocumentBackend):
@@ -2795,16 +3249,7 @@ class MsWordDocumentBackend(DeclarativeDocumentBackend):
             return None
         if address and hyperlink.fragment:
             address = f"{address}#{hyperlink.fragment}"
-        if address:
-            if not urlparse(address).scheme:
-                return Path(address)
-            try:
-                return AnyUrl(address)
-            except ValidationError:
-                _log.warning("Skipping malformed hyperlink address: %r", address)
-                return None
-
-        return None
+        return _resolve_hyperlink_address(address)
 
     def _is_hidden_run(
         self, run: Run, paragraph_style_chain: Sequence[CharacterStyle]
@@ -2846,6 +3291,12 @@ class MsWordDocumentBackend(DeclarativeDocumentBackend):
     ) -> list[tuple[str, Formatting | None, AnyUrl | Path | None]]:
         """Return the shown text of a paragraph with its formatting and links.
 
+        A ``w:hyperlink`` keeps the target of its relationship. A HYPERLINK
+        field (``w:fldSimple`` or a complex ``w:fldChar`` field) keeps the
+        target parsed from its instruction, including when the instruction or
+        the result spans several runs. Other fields keep their displayed text
+        and no target.
+
         Args:
             paragraph: The paragraph to read.
             with_format: Whether to resolve the run formatting and the hyperlink
@@ -2854,87 +3305,10 @@ class MsWordDocumentBackend(DeclarativeDocumentBackend):
 
         Returns:
             One ``(text, formatting, hyperlink)`` tuple per run or hyperlink.
+            Adjacent runs of one HYPERLINK field result that share formatting
+            are one tuple.
         """
-        content: list[tuple[str, Formatting | None, AnyUrl | Path | None]] = []
-        # A fully hidden paragraph keeps its text; it goes to the invisible layer.
-        show_all = not self._uses_hidden_text or self._is_hidden_paragraph(paragraph)
-
-        def _is_shown(run: Run) -> bool:
-            return show_all or not self._is_hidden_run(
-                run, self._get_style_chain(paragraph.style)
-            )
-
-        def _get_format(run: Run) -> Formatting | None:
-            if not with_format:
-                return None
-            return self._get_format_from_run(
-                run, paragraph, self._get_style_chain(paragraph.style)
-            )
-
-        def _get_children_recursive(node):
-            for child in node:
-                tag_name = etree.QName(child).localname
-                if tag_name in {"smartTag", "customXml", "ins", "fldSimple"}:
-                    yield from _get_children_recursive(child)
-                else:
-                    yield child
-
-        for child in _get_children_recursive(paragraph._p):
-            tag_name = etree.QName(child).localname
-
-            if tag_name == "sdt":
-                runs = [
-                    run
-                    for run in (
-                        Run(r_el, paragraph) for r_el in _SDT_CONTENT_RUNS_XPATH(child)
-                    )
-                    if _is_shown(run)
-                ]
-                text = "".join(t for run in runs for t in run._r.xpath("./w:t/text()"))
-                if len(text) == 0:
-                    continue
-
-                content.append((text, _get_format(runs[0]) if runs else None, None))
-                continue
-
-            if tag_name not in {"r", "hyperlink"}:
-                continue
-
-            item = (
-                Run(child, paragraph)
-                if tag_name == "r"
-                else Hyperlink(child, paragraph)
-            )
-
-            if isinstance(item, Hyperlink):
-                # Hyperlink.text and Hyperlink.runs only read the direct w:r
-                # children, so also read the runs nested in the same wrappers
-                # as above (e.g. a tracked insertion inside the link).
-                all_runs = [
-                    Run(r_el, paragraph)
-                    for r_el in _get_children_recursive(child)
-                    if r_el.tag == f"{_W_NS_CLARK}r"
-                ]
-                runs = [run for run in all_runs if _is_shown(run)]
-                if all_runs and not runs:
-                    continue  # a fully hidden link
-                content.append(
-                    (
-                        "".join(_get_run_text(run) for run in runs),
-                        _get_format(runs[0]) if runs else None,
-                        self._get_hyperlink_target(item) if with_format else None,
-                    )
-                )
-            elif _is_shown(item):
-                content.append(
-                    (
-                        _get_run_text(item),
-                        _get_format(item),
-                        None,
-                    )
-                )
-
-        return content
+        return _ParagraphContentReader(self, paragraph, with_format=with_format).read()
 
     def _get_paragraph_content(
         self, paragraph: Paragraph

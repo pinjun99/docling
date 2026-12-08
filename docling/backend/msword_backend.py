@@ -1094,15 +1094,7 @@ class MsWordDocumentBackend(DeclarativeDocumentBackend):
         self.valid: bool = False
         # Initialise the parents for the hierarchy
         self.max_levels: int = 10
-        self.level_at_new_list: int | None = None
-        self.level_start_ilevel: int = 0
-        self.parents: dict[int, NodeItem | None] = {}
-        self.numbered_headers: dict[int, int] = {}
-        # Counter of the last numbered heading, per (numId, ilvl).
-        self.heading_counters: dict[tuple[int, int], int] = {}
         self.equation_bookends: str = "<eq>{EQ}</eq>"
-        # Track processed textbox elements to avoid duplication
-        self.processed_textbox_elements: set[etree._Element] = set()
         self.docx_to_pdf_converter: Callable | None = None
         self.docx_to_pdf_converter_init = False
         self.display_drawingml_warning = True
@@ -1111,66 +1103,15 @@ class MsWordDocumentBackend(DeclarativeDocumentBackend):
         # an XPath lookup over the styles part in python-docx, and styles do
         # not change during conversion.
         self._style_chain_cache: dict[Any, tuple[CharacterStyle, ...]] = {}
-        self._last_paragraph_content: (
-            tuple[Any, list[tuple[str, Formatting | None, AnyUrl | Path | None]]] | None
-        ) = None
         self._xml_comments: list[str] = []
-
-        for i in range(-1, self.max_levels):
-            self.parents[i] = None
-
-        self.level = 0
-        self.listIter = 0
-        # Track list counters per numId and ilvl
-        self.list_counters: dict[tuple[int, int], int] = {}
-        # numIds already opened in this document. Word numbers continuously
-        # per numId, so a numId that reappears is a resumed list, not a new one
-        self.started_numids: set[int] = set()
-        # Track the last numId to handle list continuation after interruptions
-        self.last_numid: int | None = None
-        # Track the last list group and its parent to reuse only in same context
-        self.last_list_group: ListGroup | None = None
-        self.last_list_group_numid: int | None = None
-        self.last_list_group_parent: NodeItem | None = None
-        # Empty paragraphs before a resumed list item, deleted at the end of
-        # convert(); keyed by reference, as a later resume finds them again
-        self._deferred_empty_paragraphs: dict[str, TextItem] = {}
-        # Lists nested under an open list's item by left indentation, innermost
-        # last, and the last list item's effective left indentation in twips
-        self.nested_lists: list[_NestedList] = []
-        self.last_list_left_indent: int = 0
-        # Set starting content layer
-        self.content_layer = ContentLayer.BODY
-
-        self.history: dict[str, Any] = {
-            "names": [None],
-            "levels": [None],
-            "numids": [None],
-            "indents": [None],
-        }
-
         # Track comment mappings: comment_id -> comment object
         self.comment_map: dict[str, Any] = {}
-        # Track paragraph elements to their comment IDs
-        self.paragraph_comment_map: dict[etree._Element, list[str]] = {}
-        # Track text items created from each paragraph element
-        self.paragraph_to_items: dict[etree._Element, list[RefItem]] = {}
-        # True when the previous sibling item is a code block; lets indented,
-        # punctuation-free continuation lines stay in the block.
-        self._prev_sibling_is_code: bool = False
-        # Forces the next code paragraph to start a fresh block; set at
-        # boundaries that add no item of their own (1x1 tables, headers).
-        self._force_new_code_block: bool = False
-        # Blank code paragraphs are buffered so a block never ends in them.
-        self._pending_code_blank_lines: int = 0
         # The document default style's font is not evidence of code.
         self._default_paragraph_style: BaseStyle | None = None
         # Whether any part uses w:vanish; most documents do not, and then the
         # per-run hidden checks are skipped.
         self._uses_hidden_text = False
-        # The layer around a hidden paragraph while it is added. List groups
-        # stay on it, so a hidden item does not hide the shown items with it.
-        self._layer_around_hidden: ContentLayer | None = None
+        self._reset_conversion_state()
 
         self.docx_obj = self.load_msword_file(
             path_or_stream=self.path_or_stream,
@@ -1222,6 +1163,73 @@ class MsWordDocumentBackend(DeclarativeDocumentBackend):
     def supported_formats(cls) -> set[InputFormat]:
         return {InputFormat.DOCX, InputFormat.DOC, InputFormat.RTF}
 
+    def _reset_conversion_state(self) -> None:
+        """Restore the walk state that one ``convert()`` call changes.
+
+        ``convert()`` builds a new ``DoclingDocument`` on every call. These
+        fields hold items from that document. A later call must not resolve
+        them against the new, empty document.
+        """
+        self.level_at_new_list: int | None = None
+        self.level_start_ilevel: int = 0
+        self.parents: dict[int, NodeItem | None] = {}
+        for level in range(-1, self.max_levels):
+            self.parents[level] = None
+        self.numbered_headers: dict[int, int] = {}
+        # Counter of the last numbered heading, per (numId, ilvl).
+        self.heading_counters: dict[tuple[int, int], int] = {}
+        # Track processed textbox elements to avoid duplication
+        self.processed_textbox_elements: set[etree._Element] = set()
+        self._last_paragraph_content: (
+            tuple[Any, list[tuple[str, Formatting | None, AnyUrl | Path | None]]] | None
+        ) = None
+
+        self.level = 0
+        self.listIter = 0
+        # Track list counters per numId and ilvl
+        self.list_counters: dict[tuple[int, int], int] = {}
+        # numIds already opened in this document. Word numbers continuously
+        # per numId, so a numId that reappears is a resumed list, not a new one
+        self.started_numids: set[int] = set()
+        # Track the last numId to handle list continuation after interruptions
+        self.last_numid: int | None = None
+        # Track the last list group and its parent to reuse only in same context
+        self.last_list_group: ListGroup | None = None
+        self.last_list_group_numid: int | None = None
+        self.last_list_group_parent: NodeItem | None = None
+        # Empty paragraphs before a resumed list item, deleted at the end of
+        # convert(); keyed by reference, as a later resume finds them again
+        self._deferred_empty_paragraphs: dict[str, TextItem] = {}
+        # Lists nested under an open list's item by left indentation, innermost
+        # last, and the last list item's effective left indentation in twips
+        self.nested_lists: list[_NestedList] = []
+        self.last_list_left_indent: int = 0
+        # Set starting content layer
+        self.content_layer = ContentLayer.BODY
+
+        self.history: dict[str, Any] = {
+            "names": [None],
+            "levels": [None],
+            "numids": [None],
+            "indents": [None],
+        }
+
+        # Track paragraph elements to their comment IDs
+        self.paragraph_comment_map: dict[etree._Element, list[str]] = {}
+        # Track text items created from each paragraph element
+        self.paragraph_to_items: dict[etree._Element, list[RefItem]] = {}
+        # True when the previous sibling item is a code block; lets indented,
+        # punctuation-free continuation lines stay in the block.
+        self._prev_sibling_is_code: bool = False
+        # Forces the next code paragraph to start a fresh block; set at
+        # boundaries that add no item of their own (1x1 tables, headers).
+        self._force_new_code_block: bool = False
+        # Blank code paragraphs are buffered so a block never ends in them.
+        self._pending_code_blank_lines: int = 0
+        # The layer around a hidden paragraph while it is added. List groups
+        # stay on it, so a hidden item does not hide the shown items with it.
+        self._layer_around_hidden: ContentLayer | None = None
+
     @override
     def convert(self) -> DoclingDocument:
         """Parses the DOCX into a structured document model.
@@ -1239,10 +1247,8 @@ class MsWordDocumentBackend(DeclarativeDocumentBackend):
         doc = DoclingDocument(name=self.file.stem or "file", origin=origin)
         if self.is_valid():
             assert self.docx_obj is not None
-            # Reset mappings for a fresh conversion pass
-            self.paragraph_comment_map.clear()
-            self.paragraph_to_items.clear()
-            self._deferred_empty_paragraphs.clear()
+            # Drop items stored by the previous pass before walking again.
+            self._reset_conversion_state()
             doc, _ = self._walk_linear(self.docx_obj.element.body, doc)
             self._add_header_footer(self.docx_obj, doc)
             # Add comments and link them to annotated paragraphs

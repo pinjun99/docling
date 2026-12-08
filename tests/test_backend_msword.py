@@ -2229,6 +2229,43 @@ def test_docx_code_blocks():
     )
 
 
+def test_convert_twice_returns_the_same_document():
+    """A second ``convert()`` on one backend returns the same document.
+
+    A heading, a list, or a code block stores items from the first
+    ``DoclingDocument`` on the backend. The next call used to resolve those
+    items against a new, empty document and raise ``IndexError``.
+    """
+    source = Document()
+    _add_code_style(source)
+    source.add_heading("Heading", level=1)
+    source.add_paragraph("first", style="List Bullet")
+    source.add_paragraph("one", style="List Number")
+    source.add_paragraph("two", style="List Number")
+    source.add_paragraph("alpha = 1", style="Source Code")
+    source.add_paragraph("beta = 2", style="Source Code")
+
+    stream = BytesIO()
+    source.save(stream)
+    stream.seek(0)
+    in_doc = InputDocument(
+        path_or_stream=stream,
+        format=InputFormat.DOCX,
+        backend=MsWordDocumentBackend,
+        filename="twice.docx",
+    )
+    backend = in_doc._backend
+    first = backend.convert()
+    second = backend.convert()
+
+    expected = (
+        "## Heading\n\n- first\n\n1. one\n2. two\n\n```\nalpha = 1\nbeta = 2\n```"
+    )
+    assert first.export_to_markdown() == expected
+    assert second.export_to_markdown() == expected
+    assert first.export_to_dict() == second.export_to_dict()
+
+
 def test_docx_code_block_merging(tmp_path):
     """Merging, boundary, and list-interaction rules for code blocks."""
     # Interior blank paragraphs are preserved; trailing blanks are dropped.
